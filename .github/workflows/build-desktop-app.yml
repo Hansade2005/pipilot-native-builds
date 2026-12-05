@@ -1,0 +1,134 @@
+name: Build Desktop App
+
+# Build + package an Electron or Tauri app from source on all three OSes (PiPilot Desktop Studio).
+# The app's source is committed under `source_dir` on a short-lived branch (nb-<run_tag>) by
+# PiPilot's backend, which dispatches this workflow on that branch and deletes the branch when the
+# run ends. One installer per OS is uploaded as native-installer-<target>, the artifact name the
+# backend's download endpoint already serves.
+#   electron: npm install, npm run build, electron-builder (.dmg / NSIS Setup.exe / .AppImage)
+#   tauri:    npm install, tauri build (.dmg / NSIS setup.exe / .AppImage)
+# Builds are unsigned.
+run-name: "desktop ${{ inputs.kind }} ${{ inputs.app_slug }} ${{ inputs.run_tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_dir:
+        description: 'Path to the app source (contains package.json)'
+        required: false
+        default: 'desktop-app'
+      kind:
+        description: 'electron or tauri'
+        required: false
+        default: 'electron'
+      app_slug:
+        description: 'Short slug for the installer file names'
+        required: false
+        default: 'app'
+      run_tag:
+        description: 'Opaque marker so the backend can find this run'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "${{ matrix.target }} ${{ inputs.kind }} build"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: windows
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.source_dir }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Linux libraries (Tauri)
+        if: inputs.kind == 'tauri' && matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf libayatana-appindicator3-dev libfuse2
+
+      - name: Rust toolchain (Tauri)
+        if: inputs.kind == 'tauri'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      # ---------------- Electron ----------------
+      - name: Build the web UI (Electron)
+        if: inputs.kind != 'tauri'
+        run: npm run build
+
+      - name: Package with electron-builder
+        if: inputs.kind != 'tauri'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          case "${{ matrix.target }}" in
+            macos)   ARGS="--mac dmg --universal" ;;
+            windows) ARGS="--win nsis --x64" ;;
+            *)       ARGS="--linux AppImage --x64" ;;
+          esac
+          if [ -x node_modules/.bin/electron-builder ] || [ -f node_modules/.bin/electron-builder.cmd ]; then EB="npx electron-builder"; else EB="npx --yes electron-builder@25"; fi
+          $EB $ARGS --publish never -c.directories.output=release
+          ls -la release || true
+
+      # ---------------- Tauri ----------------
+      - name: App icons (Tauri apps that ship none)
+        if: inputs.kind == 'tauri'
+        run: |
+          if [ ! -f src-tauri/icons/icon.ico ]; then
+            npx tauri icon "$GITHUB_WORKSPACE/assets/icon.png"
+            node -e 'const fs=require("fs");const f="src-tauri/tauri.conf.json";const c=JSON.parse(fs.readFileSync(f,"utf8"));c.bundle=c.bundle||{};c.bundle.active=true;c.bundle.icon=["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"];fs.writeFileSync(f,JSON.stringify(c,null,2))'
+          fi
+
+      - name: Package with Tauri
+        if: inputs.kind == 'tauri'
+        run: |
+          case "${{ matrix.target }}" in
+            macos)   npx tauri build --target universal-apple-darwin --bundles dmg ;;
+            windows) npx tauri build --bundles nsis ;;
+            *)       npx tauri build --bundles appimage ;;
+          esac
+
+      # ---------------- One installer per OS ----------------
+      - name: Collect the installer
+        run: |
+          mkdir -p installers
+          SLUG="${{ inputs.app_slug }}"
+          if [ "${{ inputs.kind }}" = "tauri" ]; then ROOT=src-tauri/target; else ROOT=release; fi
+          case "${{ matrix.target }}" in
+            macos)   F=$(find "$ROOT" -name "*.dmg" -type f | head -1); OUT="$SLUG.dmg" ;;
+            windows) F=$(find "$ROOT" -name "*.exe" -type f \( -iname "*setup*" -o -path "*nsis*" \) | head -1); OUT="$SLUG-Setup.exe" ;;
+            *)       F=$(find "$ROOT" -name "*.AppImage" -type f | head -1); OUT="$SLUG.AppImage" ;;
+          esac
+          if [ -z "$F" ]; then echo "No installer was produced for ${{ matrix.target }}"; find "$ROOT" -maxdepth 4 | head -80; exit 1; fi
+          cp "$F" "installers/$OUT"
+          ls -la installers
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-installer-${{ matrix.target }}
+          path: ${{ inputs.source_dir }}/installers/*
+          if-no-files-found: error
